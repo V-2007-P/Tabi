@@ -1,0 +1,94 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: tabi-db
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tabi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tabi_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-tabi_db}
+    volumes:
+      - tabi_pg_data:/var/lib/postgresql/data
+      - ./backend/app/db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tabi} -d ${POSTGRES_DB:-tabi_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: tabi-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - tabi_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: tabi-backend
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://tabi:tabi_secret@db:5432/tabi_db}
+      SYNC_DATABASE_URL: ${SYNC_DATABASE_URL:-postgresql://tabi:tabi_secret@db:5432/tabi_db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_TRANSCRIBE_MODEL: ${GEMINI_TRANSCRIBE_MODEL:-gemini-3.5-transcribe}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
+      LLM_MAX_HISTORY_TURNS: ${LLM_MAX_HISTORY_TURNS:-4}
+      LLM_MAX_INPUT_TOKEN_BUDGET: ${LLM_MAX_INPUT_TOKEN_BUDGET:-2400}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-650}
+      LLM_MAX_REQUESTS_PER_MINUTE: ${LLM_MAX_REQUESTS_PER_MINUTE:-12}
+      SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      TABI_RECOVERY_KEY: ${TABI_RECOVERY_KEY:-}
+      TABI_RECOVERY_KEY_PREVIOUS: ${TABI_RECOVERY_KEY_PREVIOUS:-}
+      RECOVERY_CLEANUP_INTERVAL_SECONDS: ${RECOVERY_CLEANUP_INTERVAL_SECONDS:-300}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
+      FRONTEND_ALLOWED_ORIGINS: ${FRONTEND_ALLOWED_ORIGINS:-http://localhost:3000}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-}
+      AUTH_COOKIE_SAMESITE: ${AUTH_COOKIE_SAMESITE:-lax}
+      AUTH_COOKIE_DOMAIN: ${AUTH_COOKIE_DOMAIN:-}
+      AUTH_OUTBOX_POLL_INTERVAL_SECONDS: ${AUTH_OUTBOX_POLL_INTERVAL_SECONDS:-15}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+    volumes:
+      - ./backend:/app
+      - ./src/data:/src_data:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+volumes:
+  tabi_pg_data:
+  tabi_redis_data:

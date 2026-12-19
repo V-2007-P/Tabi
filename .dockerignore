@@ -1,0 +1,12 @@
+**/._*
+._*
+.DS_Store
+.env
+.env.*
+!.env.example
+.git/
+node_modules/
+.next/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/.venv/
