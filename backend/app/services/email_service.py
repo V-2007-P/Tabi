@@ -1,4 +1,4 @@
-"""Transactional email delivery service powered by Gmail SMTP."""
+"""Transactional email delivery service powered by Brevo API (production) and Gmail SMTP (local fallback)."""
 
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
+import httpx
 from sqlalchemy import or_, select
 
 from app.core.auth import hash_session_token
@@ -292,14 +293,20 @@ def render_password_reset_email_html(full_name: str, reset_url: str, ttl_minutes
 </html>"""
 
 
-def is_email_configured(cfg: Settings | None = None) -> bool:
+def _has_brevo_config(cfg: Settings) -> bool:
+    """Return True when Brevo API key and a valid sender address are configured."""
+    api_key = (cfg.brevo_api_key or "").strip()
+    from_email = (cfg.brevo_from_email or cfg.smtp_from_email or "").strip()
+    return bool(api_key and from_email and "@" in from_email)
+
+
+def _has_smtp_config(cfg: Settings) -> bool:
     """Return True when mandatory SMTP settings and sender address are configured."""
-    active_cfg = cfg or settings
-    host = (active_cfg.smtp_host or "").strip()
-    username = (active_cfg.smtp_username or "").strip()
-    password = (active_cfg.smtp_password or "").strip()
-    from_email = (active_cfg.smtp_from_email or "").strip()
-    port = int(active_cfg.smtp_port or 0)
+    host = (cfg.smtp_host or "").strip()
+    username = (cfg.smtp_username or "").strip()
+    password = (cfg.smtp_password or "").strip()
+    from_email = (cfg.smtp_from_email or "").strip()
+    port = int(cfg.smtp_port or 0)
     return bool(
         host
         and 0 < port <= 65535
@@ -308,6 +315,116 @@ def is_email_configured(cfg: Settings | None = None) -> bool:
         and from_email
         and "@" in from_email
     )
+
+
+def is_email_configured(cfg: Settings | None = None) -> bool:
+    """Return True when Brevo API (preferred/production) or SMTP fallback is configured."""
+    active_cfg = cfg or settings
+    if _has_brevo_config(active_cfg):
+        return True
+    if (active_cfg.environment or "").strip().lower() == "production":
+        return False
+    return _has_smtp_config(active_cfg)
+
+
+def _parse_sender(from_email: str) -> dict[str, str]:
+    """Parse an RFC 5322 sender string into Brevo's {name, email} payload."""
+    name, addr = parseaddr(from_email.strip())
+    email = addr.strip() or from_email.strip()
+    return {"name": name.strip() or "Tabi", "email": email}
+
+
+async def _send_brevo_email(
+    *,
+    recipient_email: str,
+    subject: str,
+    html_body: str,
+    text_body: str,
+    cfg: Settings,
+) -> dict[str, Any]:
+    """Dispatch a transactional email via the Brevo HTTPS API."""
+    api_key = (cfg.brevo_api_key or "").strip()
+    from_email = (cfg.brevo_from_email or cfg.smtp_from_email or "").strip()
+    if not api_key or not from_email or "@" not in from_email:
+        raise EmailDeliveryError(
+            "Transactional email provider (Brevo) is not configured.",
+            status_code=503,
+            error_code="configuration_error",
+            is_transient=False,
+        )
+
+    api_url = (cfg.brevo_api_url or "https://api.brevo.com/v3/smtp/email").strip()
+    headers = {
+        "api-key": api_key,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "sender": _parse_sender(from_email),
+        "to": [{"email": recipient_email}],
+        "subject": subject,
+        "htmlContent": html_body,
+        "textContent": text_body,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(api_url, headers=headers, json=payload)
+    except (httpx.TimeoutException, httpx.RequestError) as exc:
+        logger.warning("Brevo API network error (%s)", type(exc).__name__)
+        raise EmailDeliveryError(
+            "Email provider network error.",
+            status_code=502,
+            error_code="network_error",
+            is_transient=True,
+        ) from exc
+
+    status_code = response.status_code
+    if status_code in (401, 403):
+        logger.warning("Brevo API authentication failed (status=%s)", status_code)
+        raise EmailDeliveryError(
+            "Email provider authentication failed.",
+            status_code=502,
+            error_code="brevo_auth_error",
+            is_transient=False,
+        )
+    if status_code == 429:
+        logger.warning("Brevo API rate limited (status=429)")
+        raise EmailDeliveryError(
+            "Email provider rate limit exceeded.",
+            status_code=503,
+            error_code="brevo_rate_limit",
+            is_transient=True,
+        )
+    if 500 <= status_code < 600:
+        logger.warning("Brevo API server error (status=%s)", status_code)
+        raise EmailDeliveryError(
+            f"Email provider transient error ({status_code}).",
+            status_code=502,
+            error_code="brevo_5xx",
+            is_transient=True,
+        )
+    if status_code < 200 or status_code >= 300:
+        logger.warning("Brevo API rejected email (status=%s)", status_code)
+        raise EmailDeliveryError(
+            f"Email delivery rejected ({status_code}).",
+            status_code=502,
+            error_code="brevo_4xx",
+            is_transient=False,
+        )
+
+    message_id = ""
+    try:
+        data = response.json() if response.content else {}
+        if isinstance(data, dict):
+            message_id = str(data.get("messageId") or "").strip()
+    except ValueError:
+        message_id = ""
+    if not message_id:
+        message_id = make_msgid()
+
+    logger.info("Email accepted by Brevo API (message_id=%s)", message_id)
+    return {"delivered": True, "provider_message_id": message_id}
 
 
 def _send_smtp_sync(
@@ -356,9 +473,24 @@ async def _send_smtp_email(
     idempotency_key: str | None = None,
     cfg: Settings | None = None,
 ) -> dict[str, Any]:
-    """Dispatch an email via Gmail SMTP without blocking the event loop or logging secrets."""
+    """Dispatch an email via Brevo API (when configured/production) or Gmail SMTP fallback."""
     del idempotency_key  # Handled at the outbox/dossier persistence layer.
     active_cfg = cfg or settings
+    if (active_cfg.brevo_api_key or "").strip():
+        return await _send_brevo_email(
+            recipient_email=recipient_email,
+            subject=subject,
+            html_body=html_body,
+            text_body=text_body,
+            cfg=active_cfg,
+        )
+    if (active_cfg.environment or "").strip().lower() == "production":
+        raise EmailDeliveryError(
+            "Transactional email provider (Brevo) is not configured for production.",
+            status_code=503,
+            error_code="configuration_error",
+            is_transient=False,
+        )
     if not is_email_configured(active_cfg):
         raise EmailDeliveryError(
             "Transactional email provider (SMTP) is not configured.",

@@ -78,6 +78,10 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_from_email: str = ""
     smtp_use_tls: bool = True
+
+    brevo_api_key: str = ""
+    brevo_from_email: str = ""
+    brevo_api_url: str = "https://api.brevo.com/v3/smtp/email"
     default_daily_local_spend_usd: int = 85
     static_fx_as_of: str = "2026-12-01T00:00:00Z"
     admin_email: str = ""
@@ -132,17 +136,25 @@ def validate_production_config(cfg: Settings | None = None) -> None:
     if not redis_url or not redis_url.startswith(("redis://", "rediss://")):
         raise RuntimeError("REDIS_URL must be configured in production.")
 
-    if not (active.smtp_host or "").strip():
-        raise RuntimeError("SMTP_HOST must be configured in production.")
-    if active.smtp_port <= 0 or active.smtp_port > 65535:
-        raise RuntimeError("SMTP_PORT must be a valid TCP port in production.")
-    if not (active.smtp_username or "").strip():
-        raise RuntimeError("SMTP_USERNAME must be configured in production.")
-    if not (active.smtp_password or "").strip():
-        raise RuntimeError("SMTP_PASSWORD must be configured in production.")
-    from_email = (active.smtp_from_email or "").strip()
-    if not from_email or "@" not in from_email:
-        raise RuntimeError("SMTP_FROM_EMAIL must be a valid sender address in production.")
+    brevo_key = (active.brevo_api_key or "").strip()
+    if brevo_key:
+        from_email = (active.brevo_from_email or active.smtp_from_email or "").strip()
+        if not from_email or "@" not in from_email:
+            raise RuntimeError(
+                "BREVO_FROM_EMAIL or SMTP_FROM_EMAIL must be a valid sender address in production."
+            )
+    else:
+        if not (active.smtp_host or "").strip():
+            raise RuntimeError("SMTP_HOST must be configured in production.")
+        if active.smtp_port <= 0 or active.smtp_port > 65535:
+            raise RuntimeError("SMTP_PORT must be a valid TCP port in production.")
+        if not (active.smtp_username or "").strip():
+            raise RuntimeError("SMTP_USERNAME must be configured in production.")
+        if not (active.smtp_password or "").strip():
+            raise RuntimeError("SMTP_PASSWORD must be configured in production.")
+        from_email = (active.smtp_from_email or "").strip()
+        if not from_email or "@" not in from_email:
+            raise RuntimeError("SMTP_FROM_EMAIL must be a valid sender address in production.")
 
     gemini_key = (active.gemini_api_key or "").strip()
     if not gemini_key or gemini_key == "your_gemini_api_key_here":
